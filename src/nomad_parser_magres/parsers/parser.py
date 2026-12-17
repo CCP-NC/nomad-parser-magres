@@ -28,7 +28,6 @@ from nomad_nmr_schema.schema_packages.schema_package import (
     MagneticSusceptibility,
     Outputs,
 )
-from nomad_simulations.schema_packages.atoms_state import AtomsState
 from nomad_simulations.schema_packages.general import Program, Simulation
 from nomad_simulations.schema_packages.model_method import (
     DFT,
@@ -38,6 +37,7 @@ from nomad_simulations.schema_packages.model_method import (
 from nomad_simulations.schema_packages.model_system import ModelSystem, Representation
 from nomad_simulations.schema_packages.basis_set import BasisSetContainer, PlaneWaveBasisSet
 from nomad_simulations.schema_packages.numerical_settings import KMesh, KSpace
+from nomad_simulations.schema_packages.particle_state import AtomState
 
 from .workflow import (
     NMRMagRes,
@@ -275,7 +275,7 @@ class MagresParser(MatchingParser):
     program_class = Program
     model_system_class = ModelSystem
     model_method_class = ModelMethod
-    atom_state_class = AtomsState
+    atom_state_class = AtomState
     magres_outputs_class = Outputs
     indirect_spin_spin_couplings_class = IndirectSpinSpinCoupling
     indirect_spin_spin_couplings_fc_class = IndirectSpinSpinCouplingFermiContact
@@ -668,13 +668,13 @@ class MagresParser(MatchingParser):
             label = getattr(ps, 'label', None)  # label is now label_index (e.g., H1_1)
             if label is None:
                 logger.error(
-                    '`AtomsState` for particle state is missing a valid `label` attribute.',
+                    '`AtomState` for particle state is missing a valid `label` attribute.',
                     particle_state=str(ps),
                 )
                 continue
             if index is None:
                 logger.error(
-                    '`AtomsState` for particle state is missing a valid `index` attribute.',
+                    '`AtomState` for particle state is missing a valid `index` attribute.',
                     particle_state=str(ps),
                 )
                 continue
@@ -703,7 +703,7 @@ class MagresParser(MatchingParser):
             self.particle_pair_lookup = {}
             return
 
-        # Build single lookup for label/index to AtomsState and index
+        # Build single lookup for label/index to AtomState and index
         for idx in range(len(indices)):
             ps = particle_states[idx]
             index = indices[idx]
@@ -711,13 +711,13 @@ class MagresParser(MatchingParser):
             label = getattr(ps, 'label', None)  # label is now label_index (e.g., H1_1)
             if label is None:
                 logger.error(
-                    '`AtomsState` for particle state is missing a valid `label` attribute.',
+                    '`AtomState` for particle state is missing a valid `label` attribute.',
                     particle_state=str(ps),
                 )
                 continue
             if idx is None:
                 logger.error(
-                    '`AtomsState` for particle state is missing a valid `label` attribute.',
+                    '`AtomState` for particle state is missing a valid `label` attribute.',
                     particle_state=str(ps),
                 )
                 continue
@@ -746,7 +746,7 @@ class MagresParser(MatchingParser):
 
         Returns:
             tuple: (ps, values)
-                ps: The AtomsState object from self.particle_lookup corresponding to (label, index),
+                ps: The AtomState object from self.particle_lookup corresponding to (label, index),
                     or None if not found.
                 values: The 3x3 numpy array of tensor values, or None if ps is None.
         """
@@ -782,7 +782,7 @@ class MagresParser(MatchingParser):
         pair = self.particle_pair_lookup.get((label1, label2))
         if pair is None:
             logger.warning(
-                'Could not find AtomsState pair.',
+                'Could not find AtomState pair.',
                 label_1=label1,
                 label_2=label2,
             )

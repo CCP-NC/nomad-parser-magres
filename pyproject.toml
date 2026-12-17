@@ -27,9 +27,9 @@ maintainers = [
 license = { file = "LICENSE" }
 dependencies = [
     "nomad-lab >= 1.4.2",
-    "nomad-simulations @ git+https://github.com/nomad-coe/nomad-simulations.git@develop",
+    "nomad-simulations>=0.11.0",
     "nomad-schema-plugin-simulation-workflow>=1.0.1",
-    "nomad-nmr-schema @ git+https://github.com/FAIRmat-NFDI/nomad-schema-plugin-nmr.git@v0.1.6",
+    "nomad-nmr-schema @ git+https://github.com/FAIRmat-NFDI/nomad-schema-plugin-nmr.git@v0.1.9",
 ]
 
 [project.urls]
