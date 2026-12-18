@@ -43,6 +43,8 @@ from .workflow import (
     NMRMagRes,
     NMRMagResMethod,
     NMRMagResResults,
+    get_archive_program_name,
+    select_companion_archives,
 )
 
 # Updated regex to match floating point numbers from various scientific notations
@@ -1316,51 +1318,94 @@ class MagresParser(MatchingParser):
         return outputs
 
     def parse_nmr_magres_file_format(
-        self, nmr_first_principles_archive: 'EntryArchive'
+        self,
+        nmr_first_principles_archive: 'EntryArchive | None' = None,
+        geom_opt_archive: 'EntryArchive | None' = None,
     ):
         """
-        Automatically parses the NMR Magres workflow. Here, `self.archive` is the
-        NMR magres archive in which we will link the original NMR first principles (CASTEP
-        or QuantumESPRESSO) entry.
+        Automatically builds the NMR MagRes workflow on `self.archive`, linking
+        the companion first-principles NMR calculation (CASTEP / Quantum ESPRESSO)
+        and, when available, the preceding GeometryOptimization calculation.
 
         Args:
-            nmr_first_principles_archive (EntryArchive): the NMR (first principles) CASTEP or QuantumESPRESSO archive.
+            nmr_first_principles_archive: the companion NMR CASTEP or QE archive.
+            geom_opt_archive: optional preceding GeometryOptimization archive.
         """
+        if nmr_first_principles_archive is None and geom_opt_archive is None:
+            return
+
         workflow = self.workflow_class(
             method=self.workflow_method_class(), results=self.workflow_results_class()
         )
         workflow.name = 'NMR Magres'
 
-        # ! Fix this once CASTEP and QuantumESPRESSO use the new `nomad-simulations` schema under 'data'
-        # Method
-        # method_nmr = extract_section(nmr_first_principles_archive, ['run', 'method'])
-        # workflow.method.nmr_method_ref = method_nmr
+        # Method reference from first-principles NMR archive (nomad-simulations)
+        if nmr_first_principles_archive is not None:
+            method_nmr = extract_section(
+                nmr_first_principles_archive, ['data', 'model_method']
+            )
+            if method_nmr is not None:
+                workflow.method.nmr_method_ref = method_nmr
 
-        # Inputs and Outputs
-        # ! Fix this to extract `input_structure` from `nmr_first_principles_archive` once
-        # ! CASTEP and QuantumESPRESSO use the new `nomad-simulations` schema under 'data'
-        input_structure = extract_section(self.archive, ['data', 'model_system'])
         nmr_magres_calculation = extract_section(self.archive, ['data', 'outputs'])
-        if input_structure:
+        nmr_input_structure = (
+            extract_section(nmr_first_principles_archive, ['data', 'model_system'])
+            if nmr_first_principles_archive is not None
+            else None
+        ) or extract_section(self.archive, ['data', 'model_system'])
+
+        # Determine initial/final structures for optional GeometryOptimization step
+        geom_initial_structure = None
+        geom_final_structure = None
+        if geom_opt_archive is not None:
+            geom_systems = getattr(
+                getattr(geom_opt_archive, 'data', None), 'model_system', None
+            ) or []
+            if geom_systems:
+                geom_initial_structure = geom_systems[0]
+                geom_final_structure = geom_systems[-1]
+
+        # Overall workflow inputs & outputs
+        overall_input = geom_initial_structure or nmr_input_structure
+        if overall_input is not None:
             workflow.m_add_sub_section(
                 self.workflow_class.inputs,
-                Link(name='Input structure', section=input_structure),
+                Link(name='Input structure', section=overall_input),
             )
-        if nmr_magres_calculation:
+        if nmr_magres_calculation is not None:
             workflow.m_add_sub_section(
                 self.workflow_class.outputs,
                 Link(name='Output NMR calculation', section=nmr_magres_calculation),
             )
 
-        # NMR (first principles) task
-        # ! Fix this once CASTEP and QuantumESPRESSO use the new `nomad-simulations` schema under 'data'
-        program_name = nmr_first_principles_archive.run[-1].program.name
-        if nmr_first_principles_archive.workflow2:
+        # Task 1: optional preceding GeometryOptimization
+        if geom_opt_archive is not None and geom_opt_archive.workflow2 is not None:
+            geom_program = get_archive_program_name(geom_opt_archive)
+            geom_task = TaskReference(task=geom_opt_archive.workflow2)
+            geom_task.name = f'GeometryOptimization {geom_program}'
+            if geom_initial_structure is not None:
+                geom_task.inputs = [
+                    Link(name='Initial structure', section=geom_initial_structure)
+                ]
+            if geom_final_structure is not None:
+                geom_task.outputs = [
+                    Link(name='Optimized structure', section=geom_final_structure)
+                ]
+            workflow.m_add_sub_section(self.workflow_class.tasks, geom_task)
+
+        # Task 2: NMR first-principles calculation (CASTEP / Quantum ESPRESSO)
+        if (
+            nmr_first_principles_archive is not None
+            and nmr_first_principles_archive.workflow2 is not None
+        ):
+            program_name = get_archive_program_name(nmr_first_principles_archive)
             task = TaskReference(task=nmr_first_principles_archive.workflow2)
             task.name = f'NMR FirstPrinciples {program_name}'
-            if input_structure:
-                task.inputs = [Link(name='Input structure', section=input_structure)]
-            if nmr_magres_calculation:
+            if nmr_input_structure is not None:
+                task.inputs = [
+                    Link(name='Input structure', section=nmr_input_structure)
+                ]
+            if nmr_magres_calculation is not None:
                 task.outputs = [
                     Link(
                         name='Output NMR calculation',
@@ -1370,6 +1415,82 @@ class MagresParser(MatchingParser):
             workflow.m_add_sub_section(self.workflow_class.tasks, task)
 
         self.archive.workflow2 = workflow
+
+    def _collect_upload_candidates(
+        self, logger: 'BoundLogger'
+    ) -> list[tuple[str, 'EntryArchive']]:
+        """Load sibling archives from the current upload via NOMAD search & context."""
+        meta = getattr(self.archive, 'metadata', None)
+        upload_id = getattr(meta, 'upload_id', None)
+        main_author = getattr(meta, 'main_author', None)
+        user_id = getattr(main_author, 'user_id', None) if main_author else None
+        context = getattr(self.archive, 'm_context', None)
+        if not upload_id or context is None:
+            return []
+
+        try:
+            from nomad.app.v1.models.models import MetadataRequired  # noqa: PLC0415
+            from nomad.search import search  # noqa: PLC0415
+
+            search_ids = search(
+                owner='visible',
+                user_id=user_id,
+                query={'upload_id': upload_id},
+                required=MetadataRequired(include=['entry_id', 'mainfile']),
+            ).data
+        except Exception:
+            logger.warning(
+                'Could not resolve the entry_id and mainfile of other entries in the upload.'
+            )
+            return []
+
+        current_entry_id = getattr(meta, 'entry_id', None)
+        candidates: list[tuple[str, EntryArchive]] = []
+        for sid in search_ids:
+            entry_id = sid.get('entry_id')
+            mainfile = sid.get('mainfile', '')
+            if not entry_id or entry_id == current_entry_id:
+                continue
+            try:
+                entry_archive = context.load_archive(entry_id, upload_id, None)
+            except Exception:
+                continue
+            if entry_archive is not None:
+                candidates.append((mainfile, entry_archive))
+        return candidates
+
+    def link_companion_workflows(
+        self,
+        logger: 'BoundLogger',
+        candidates: list[tuple[str, 'EntryArchive']] | None = None,
+    ) -> bool:
+        """Discover and link companion NMR / GeometryOptimization archives in the
+        same upload onto `self.archive.workflow2`.
+
+        Returns True when at least one companion workflow was linked.
+        """
+        if candidates is None:
+            candidates = self._collect_upload_candidates(logger)
+        if not candidates:
+            return False
+
+        magres_rel = (
+            getattr(getattr(self.archive, 'metadata', None), 'mainfile', None)
+            or self.basename
+        )
+        nmr_archive, geom_archive = select_companion_archives(
+            magres_mainfile=magres_rel,
+            magres_archive=self.archive,
+            candidates=candidates,
+        )
+        if nmr_archive is None and geom_archive is None:
+            return False
+
+        self.parse_nmr_magres_file_format(
+            nmr_first_principles_archive=nmr_archive,
+            geom_opt_archive=geom_archive,
+        )
+        return True
 
     def parse(
         self,
@@ -1445,43 +1566,4 @@ class MagresParser(MatchingParser):
             simulation.outputs.append(outputs)
 
         archive.data = simulation
-        # ! this will only work after the CASTEP and QE plugin parsers are defined
-        # Try to resolve the `entry_id` and `mainfile` of other entries in the upload to connect the magres entry with the CASTEP or QuantumESPRESSO entry
-        metadata = []
-        try:
-            from nomad.app.v1.models.models import MetadataRequired
-            from nomad.search import search
-
-            upload_id = self.archive.metadata.upload_id
-            search_ids = search(
-                owner='visible',
-                user_id=self.archive.metadata.main_author.user_id,
-                query={'upload_id': upload_id},
-                required=MetadataRequired(include=['entry_id', 'mainfile']),
-            ).data
-            metadata = [[sid['entry_id'], sid['mainfile']] for sid in search_ids]
-        except Exception:
-            logger.warning(
-                'Could not resolve the entry_id and mainfile of other entries in the upload.'
-            )
-            return
-        for entry_id, mainfile in metadata:
-            # if mainfile == filepath_stripped:  # we skip the current parsed mainfile
-            #    continue
-            # We try to load the archive from its context and connect both the CASTEP and the magres entries
-            # ? add more checks on the system information for the connection?
-            try:
-                entry_archive = self.archive.m_context.load_archive(
-                    entry_id, upload_id, None
-                )
-                # ! Fix this when CASTEP parser uses the new `data` schema
-                method_label = entry_archive.run[-1].method[-1].label
-                if method_label == 'NMR':
-                    castep_archive = entry_archive
-                    # We write the workflow MagresParser.workflow_class directly in the magres entry
-                    self.parse_nmr_magres_file_format(
-                        nmr_first_principles_archive=castep_archive
-                    )
-                    break
-            except Exception:
-                continue
+        self.link_companion_workflows(logger=logger)
