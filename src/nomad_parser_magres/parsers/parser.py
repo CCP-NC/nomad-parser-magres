@@ -1,6 +1,6 @@
 import os
 import re
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
@@ -12,7 +12,8 @@ from collections import defaultdict
 
 from nomad.config import config
 from nomad.datamodel import EntryArchive
-from nomad.datamodel.metainfo.workflow import Link, TaskReference
+from nomad.datamodel.metainfo.workflow import Link, Task, TaskReference
+from nomad.metainfo import MProxy
 from nomad.parsing import MatchingParser
 from nomad.parsing.file_parser import Quantity, TextParser
 from nomad.units import ureg
@@ -1317,6 +1318,27 @@ class MagresParser(MatchingParser):
 
         return outputs
 
+    def _cross_archive_ref(
+        self,
+        target_archive: 'EntryArchive',
+        section: Any,
+        section_path: str,
+    ) -> Any:
+        """Return an `MProxy` when referencing another entry that has a real
+        `entry_id` so NOMAD populates `metadata.entry_references` (and GUI v2's
+        Connectivity cards). Falls back to the live section in unit tests."""
+        if target_archive is not self.archive:
+            entry_id = getattr(
+                getattr(target_archive, 'metadata', None), 'entry_id', None
+            )
+            if entry_id:
+                return MProxy(
+                    f'../upload/archive/{entry_id}#{section_path}',
+                    m_proxy_section=self.archive,
+                    m_proxy_context=getattr(self.archive, 'm_context', None),
+                )
+        return section
+
     def parse_nmr_magres_file_format(
         self,
         nmr_first_principles_archive: 'EntryArchive | None' = None,
@@ -1328,7 +1350,7 @@ class MagresParser(MatchingParser):
         and, when available, the preceding GeometryOptimization calculation.
 
         Args:
-            nmr_first_principles_archive: the companion NMR CASTEP or QE archive.
+            nmr_first_principles_archive: optional separate NMR CASTEP or QE archive.
             geom_opt_archive: optional preceding GeometryOptimization archive.
         """
         if nmr_first_principles_archive is None and geom_opt_archive is None:
@@ -1339,34 +1361,69 @@ class MagresParser(MatchingParser):
         )
         workflow.name = 'NMR Magres'
 
-        # Method reference from first-principles NMR archive (nomad-simulations)
+        # Method reference from separate first-principles NMR archive (nomad-simulations)
         if nmr_first_principles_archive is not None:
             method_nmr = extract_section(
                 nmr_first_principles_archive, ['data', 'model_method']
             )
             if method_nmr is not None:
-                workflow.method.nmr_method_ref = method_nmr
+                method_idx = max(
+                    0,
+                    len(
+                        getattr(
+                            getattr(nmr_first_principles_archive, 'data', None),
+                            'model_method',
+                            None,
+                        )
+                        or [method_nmr]
+                    )
+                    - 1,
+                )
+                workflow.method.nmr_method_ref = self._cross_archive_ref(
+                    nmr_first_principles_archive,
+                    method_nmr,
+                    f'/data/model_method/{method_idx}',
+                )
 
         nmr_magres_calculation = extract_section(self.archive, ['data', 'outputs'])
-        nmr_input_structure = (
-            extract_section(nmr_first_principles_archive, ['data', 'model_system'])
-            if nmr_first_principles_archive is not None
-            else None
-        ) or extract_section(self.archive, ['data', 'model_system'])
+        if nmr_first_principles_archive is not None:
+            nmr_sys = extract_section(
+                nmr_first_principles_archive, ['data', 'model_system']
+            )
+            nmr_input_structure = (
+                self._cross_archive_ref(
+                    nmr_first_principles_archive, nmr_sys, '/data/model_system/0'
+                )
+                if nmr_sys is not None
+                else extract_section(self.archive, ['data', 'model_system'])
+            )
+        else:
+            nmr_input_structure = extract_section(
+                self.archive, ['data', 'model_system']
+            )
 
         # Determine initial/final structures for optional GeometryOptimization step
-        geom_initial_structure = None
-        geom_final_structure = None
+        geom_initial_ref = None
+        geom_final_ref = None
         if geom_opt_archive is not None:
-            geom_systems = getattr(
-                getattr(geom_opt_archive, 'data', None), 'model_system', None
-            ) or []
+            geom_systems = (
+                getattr(
+                    getattr(geom_opt_archive, 'data', None), 'model_system', None
+                )
+                or []
+            )
             if geom_systems:
-                geom_initial_structure = geom_systems[0]
-                geom_final_structure = geom_systems[-1]
+                geom_initial_ref = self._cross_archive_ref(
+                    geom_opt_archive, geom_systems[0], '/data/model_system/0'
+                )
+                geom_final_ref = self._cross_archive_ref(
+                    geom_opt_archive,
+                    geom_systems[-1],
+                    f'/data/model_system/{len(geom_systems) - 1}',
+                )
 
         # Overall workflow inputs & outputs
-        overall_input = geom_initial_structure or nmr_input_structure
+        overall_input = geom_initial_ref or nmr_input_structure
         if overall_input is not None:
             workflow.m_add_sub_section(
                 self.workflow_class.inputs,
@@ -1381,25 +1438,37 @@ class MagresParser(MatchingParser):
         # Task 1: optional preceding GeometryOptimization
         if geom_opt_archive is not None and geom_opt_archive.workflow2 is not None:
             geom_program = get_archive_program_name(geom_opt_archive)
-            geom_task = TaskReference(task=geom_opt_archive.workflow2)
+            geom_task = TaskReference(
+                task=self._cross_archive_ref(
+                    geom_opt_archive, geom_opt_archive.workflow2, '/workflow2'
+                )
+            )
             geom_task.name = f'GeometryOptimization {geom_program}'
-            if geom_initial_structure is not None:
+            if geom_initial_ref is not None:
                 geom_task.inputs = [
-                    Link(name='Initial structure', section=geom_initial_structure)
+                    Link(name='Initial structure', section=geom_initial_ref)
                 ]
-            if geom_final_structure is not None:
+            if geom_final_ref is not None:
                 geom_task.outputs = [
-                    Link(name='Optimized structure', section=geom_final_structure)
+                    Link(name='Optimized structure', section=geom_final_ref)
                 ]
             workflow.m_add_sub_section(self.workflow_class.tasks, geom_task)
 
-        # Task 2: NMR first-principles calculation (CASTEP / Quantum ESPRESSO)
+        # Task 2: NMR step — either a TaskReference to a separate NMR archive
+        # (e.g. QE-GIPAW or unmerged .castep) OR an inline Task when the NMR
+        # .castep was merged into this combined .magres entry.
         if (
             nmr_first_principles_archive is not None
             and nmr_first_principles_archive.workflow2 is not None
         ):
             program_name = get_archive_program_name(nmr_first_principles_archive)
-            task = TaskReference(task=nmr_first_principles_archive.workflow2)
+            task = TaskReference(
+                task=self._cross_archive_ref(
+                    nmr_first_principles_archive,
+                    nmr_first_principles_archive.workflow2,
+                    '/workflow2',
+                )
+            )
             task.name = f'NMR FirstPrinciples {program_name}'
             if nmr_input_structure is not None:
                 task.inputs = [
@@ -1413,6 +1482,20 @@ class MagresParser(MatchingParser):
                     )
                 ]
             workflow.m_add_sub_section(self.workflow_class.tasks, task)
+        elif geom_opt_archive is not None:
+            magres_program = get_archive_program_name(self.archive)
+            nmr_task = Task(name=f'NMR {magres_program}')
+            nmr_in = geom_final_ref or nmr_input_structure
+            if nmr_in is not None:
+                nmr_task.inputs = [Link(name='Optimized structure', section=nmr_in)]
+            if nmr_magres_calculation is not None:
+                nmr_task.outputs = [
+                    Link(
+                        name='Output NMR calculation',
+                        section=nmr_magres_calculation,
+                    )
+                ]
+            workflow.m_add_sub_section(self.workflow_class.tasks, nmr_task)
 
         self.archive.workflow2 = workflow
 

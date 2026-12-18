@@ -341,3 +341,44 @@ def test_standalone_magres_returns_false():
     parser.basename = 'standalone.magres'
     assert parser.link_companion_workflows(logger=LOGGER, candidates=[]) is False
     assert magres.workflow2 is None
+
+
+def test_combined_entry_links_preceding_geomopt_with_mproxy_references():
+    geom = _make_geom_opt_archive(
+        '01_opt/si.castep',
+        ['Si', 'Si'],
+        init_frac=[[0, 0, 0], [0.26, 0.26, 0.26]],
+        init_a=5.50,
+        final_frac=[[0, 0, 0], [0.25, 0.25, 0.25]],
+        final_a=5.43,
+    )
+    geom.metadata.entry_id = 'geom_entry_123'
+
+    magres = _make_magres_archive(
+        '02_nmr/si.magres', ['Si', 'Si'], [[0, 0, 0], [0.25, 0.25, 0.25]], 5.43
+    )
+    magres.metadata.entry_id = 'magres_entry_456'
+
+    parser = MagresParser()
+    parser.archive = magres
+    parser.basename = 'si.magres'
+
+    linked = parser.link_companion_workflows(
+        logger=LOGGER,
+        candidates=[('01_opt/si.castep', geom)],
+    )
+    assert linked is True
+    assert magres.workflow2 is not None
+    assert [t.name for t in magres.workflow2.tasks] == [
+        'GeometryOptimization CASTEP',
+        'NMR CASTEP',
+    ]
+    # Task 1 must hold an unresolved MProxy so NOMAD indexes metadata.entry_references
+    raw_task_ref = magres.workflow2.tasks[0].m_get('task')
+    assert getattr(raw_task_ref, 'm_proxy_value', None) == (
+        '../upload/archive/geom_entry_123#/workflow2'
+    )
+    raw_input_ref = magres.workflow2.inputs[0].m_get('section')
+    assert getattr(raw_input_ref, 'm_proxy_value', None) == (
+        '../upload/archive/geom_entry_123#/data/model_system/0'
+    )
