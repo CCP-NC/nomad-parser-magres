@@ -28,6 +28,7 @@ license = { file = "LICENSE" }
 dependencies = [
     "nomad-lab >= 1.4.2",
     "nomad-simulations>=0.11.0",
+    "scipy>=1.10",
     "nomad-nmr-schema @ git+https://github.com/FAIRmat-NFDI/nomad-schema-plugin-nmr.git@v0.1.9",
 ]
 

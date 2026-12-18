@@ -1496,6 +1496,9 @@ class MagresParser(MatchingParser):
                     )
                 ]
             workflow.m_add_sub_section(self.workflow_class.tasks, nmr_task)
+            model_methods = getattr(self.archive.data, 'model_method', None) or []
+            if model_methods:
+                workflow.method.nmr_method_ref = model_methods[-1]
 
         self.archive.workflow2 = workflow
 
@@ -1512,15 +1515,34 @@ class MagresParser(MatchingParser):
             return []
 
         try:
-            from nomad.app.v1.models.models import MetadataRequired  # noqa: PLC0415
+            from nomad.app.v1.models.models import (  # noqa: PLC0415
+                MetadataPagination,
+                MetadataRequired,
+            )
             from nomad.search import search  # noqa: PLC0415
 
-            search_ids = search(
-                owner='visible',
-                user_id=user_id,
-                query={'upload_id': upload_id},
-                required=MetadataRequired(include=['entry_id', 'mainfile']),
-            ).data
+            search_ids: list[dict[str, Any]] = []
+            page_after: str | None = None
+            while True:
+                response = search(
+                    owner='visible',
+                    user_id=user_id,
+                    query={'upload_id': upload_id},
+                    pagination=MetadataPagination(
+                        page_size=100, page_after_value=page_after
+                    ),
+                    required=MetadataRequired(include=['entry_id', 'mainfile']),
+                )
+                batch = list(response.data or [])
+                search_ids.extend(batch)
+                next_after = (
+                    response.pagination.next_page_after_value
+                    if response.pagination is not None
+                    else None
+                )
+                if not batch or not next_after or next_after == page_after:
+                    break
+                page_after = next_after
         except Exception:
             logger.warning(
                 'Could not resolve the entry_id and mainfile of other entries in the upload.'

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import os
 from collections import Counter
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,7 @@ from nomad_simulations.schema_packages.workflow.general import (
     SimulationWorkflowMethod,
     SimulationWorkflowResults,
 )
+from scipy.optimize import linear_sum_assignment
 
 if TYPE_CHECKING:
     from nomad.datamodel import EntryArchive
@@ -192,46 +194,97 @@ def _cell_parameters(lattice: np.ndarray) -> tuple[np.ndarray, np.ndarray, float
     return lengths, angles, volume
 
 
-def _periodic_species_match(
+_IMAGE_SHIFTS = np.array(list(itertools.product((-1, 0, 1), repeat=3)), dtype=float)
+
+
+def _min_image_distances(frac_diff: np.ndarray, lattice: np.ndarray) -> np.ndarray:
+    """Minimum-image Cartesian norms of fractional differences shaped (..., 3).
+
+    Each difference is wrapped into [-0.5, 0.5) and then the 27 neighbouring images
+    are checked, so the result is the true minimum image on skewed cells too.
+    """
+    wrapped = frac_diff - np.round(frac_diff)
+    images = wrapped[..., None, :] + _IMAGE_SHIFTS
+    cart = images @ lattice
+    return np.linalg.norm(cart, axis=-1).min(axis=-1)
+
+
+def _species_indices(symbols: list[str]) -> dict[str, np.ndarray]:
+    return {
+        elem: np.array([i for i, s in enumerate(symbols) if s == elem])
+        for elem in sorted(set(symbols))
+    }
+
+
+def _assign_species(
     frac_a: np.ndarray,
     frac_b: np.ndarray,
     lattice: np.ndarray,
+    idx_a: dict[str, np.ndarray],
+    idx_b: dict[str, np.ndarray],
     *,
+    pos_tol: float,
+) -> np.ndarray | None:
+    perm = np.empty(len(frac_b), dtype=int)
+    for elem, ia in idx_a.items():
+        ib = idx_b[elem]
+        cost = _min_image_distances(
+            frac_a[ia][:, None, :] - frac_b[ib][None, :, :], lattice
+        )
+        rows, cols = linear_sum_assignment(cost)
+        if np.any(cost[rows, cols] > pos_tol):
+            return None
+        perm[ib[cols]] = ia[rows]
+    return perm
+
+
+def _match_periodic(
+    frac_a: np.ndarray,
+    frac_b: np.ndarray,
+    lattice: np.ndarray,
     symbols_a: list[str],
     symbols_b: list[str],
+    *,
     pos_tol: float,
-) -> bool:
-    """Verify every atom of each species in `frac_a` has a unique match in `frac_b`
-    under periodic boundary conditions within `pos_tol` Angstrom."""
-    species_set = sorted(set(symbols_a))
-    for elem in species_set:
-        idx_a = [i for i, s in enumerate(symbols_a) if s == elem]
-        idx_b = [i for i, s in enumerate(symbols_b) if s == elem]
-        if len(idx_a) != len(idx_b):
-            return False
-        fa = frac_a[idx_a]
-        fb = frac_b[idx_b]
-        # Pairwise fractional differences wrapped into [-0.5, 0.5)
-        diff = fa[:, None, :] - fb[None, :, :]
-        diff -= np.round(diff)
-        cart_diff = np.einsum('ijk,kl->ijl', diff, lattice)
-        dists = np.linalg.norm(cart_diff, axis=-1)
+) -> np.ndarray | None:
+    """Match atoms of B onto A under periodic boundary conditions.
 
-        used_b: set[int] = set()
-        for row in range(len(idx_a)):
-            best_j = None
-            best_d = pos_tol + 1.0
-            for col in range(len(idx_b)):
-                if col in used_b:
-                    continue
-                d = float(dists[row, col])
-                if d < best_d:
-                    best_d = d
-                    best_j = col
-            if best_j is None or best_d > pos_tol:
-                return False
-            used_b.add(best_j)
-    return True
+    Returns `perm` with `perm[j]` the index in A matched to atom `j` of B, or None.
+    Zero origin shift is tried first; then B is translated so that each atom of B
+    of the rarest species lands on the first atom of that species in A.
+    """
+    idx_a = _species_indices(symbols_a)
+    idx_b = _species_indices(symbols_b)
+    if idx_a.keys() != idx_b.keys() or any(
+        len(idx_a[e]) != len(idx_b[e]) for e in idx_a
+    ):
+        return None
+
+    rarest = min(idx_a, key=lambda e: len(idx_a[e]))
+    anchor = frac_a[idx_a[rarest][0]]
+    shifts = [np.zeros(3)] + [anchor - frac_b[j] for j in idx_b[rarest]]
+    for shift in shifts:
+        perm = _assign_species(
+            frac_a, frac_b + shift, lattice, idx_a, idx_b, pos_tol=pos_tol
+        )
+        if perm is not None:
+            return perm
+    return None
+
+
+def _pair_spectra(
+    frac: np.ndarray, lattice: np.ndarray, symbols: list[str]
+) -> dict[tuple[str, str], np.ndarray]:
+    """Sorted minimum-image distances per unordered element pair."""
+    if len(symbols) < 2:
+        return {}
+    iu, ju = np.triu_indices(len(symbols), k=1)
+    dists = _min_image_distances(frac[iu] - frac[ju], lattice)
+    spectra: dict[tuple[str, str], list[float]] = {}
+    for i, j, d in zip(iu, ju, dists, strict=True):
+        key = tuple(sorted((symbols[i], symbols[j])))
+        spectra.setdefault(key, []).append(float(d))
+    return {key: np.sort(np.asarray(vals)) for key, vals in spectra.items()}
 
 
 def structures_match(
@@ -285,34 +338,92 @@ def structures_match(
                 return False
             frac_a = pos_a @ inv_a
             frac_b = pos_b @ inv_b
-            return _periodic_species_match(
-                frac_a,
-                frac_b,
-                lat_a,
-                symbols_a=symbols_a,
-                symbols_b=symbols_b,
-                pos_tol=pos_tol,
+            return (
+                _match_periodic(
+                    frac_a, frac_b, lat_a, symbols_a, symbols_b, pos_tol=pos_tol
+                )
+                is not None
             )
 
-        # Fallback for rotated equivalent lattices: compare sorted interatomic
-        # minimum-image distance spectra
+        # Fallback for rotated equivalent lattices: compare minimum-image distance
+        # spectra stratified by element pair, so distances of unlike species are
+        # never compared against each other
         try:
             inv_a = np.linalg.inv(lat_a)
             inv_b = np.linalg.inv(lat_b)
         except np.linalg.LinAlgError:
             return False
-        frac_a = pos_a @ inv_a
-        frac_b = pos_b @ inv_b
-        da = frac_a[:, None, :] - frac_a[None, :, :]
-        da -= np.round(da)
-        db = frac_b[:, None, :] - frac_b[None, :, :]
-        db -= np.round(db)
-        dist_a = np.sort(np.linalg.norm(np.einsum('ijk,kl->ijl', da, lat_a), axis=-1).ravel())
-        dist_b = np.sort(np.linalg.norm(np.einsum('ijk,kl->ijl', db, lat_b), axis=-1).ravel())
-        return bool(np.allclose(dist_a, dist_b, atol=pos_tol))
+        spec_a = _pair_spectra(pos_a @ inv_a, lat_a, symbols_a)
+        spec_b = _pair_spectra(pos_b @ inv_b, lat_b, symbols_b)
+        if spec_a.keys() != spec_b.keys():
+            return False
+        return all(
+            spec_a[key].shape == spec_b[key].shape
+            and bool(np.allclose(spec_a[key], spec_b[key], atol=pos_tol))
+            for key in spec_a
+        )
 
     # Non-periodic fallback: direct Cartesian distance matching
     return bool(np.allclose(pos_a, pos_b, atol=pos_tol))
+
+
+def align_atom_indices(
+    sim_src: Any,
+    frame_src: int,
+    sim_dst: Any,
+    frame_dst: int,
+    *,
+    pos_tol: float = 0.05,
+    cell_tol: float = 0.05,
+) -> list[int] | None:
+    """Map atoms of `sim_dst` frame onto the same atoms of `sim_src` frame.
+
+    Returns `perm` of length n_atoms such that `dst_atom[i]` corresponds to
+    `src_atom[perm[i]]`, or None when the frames do not match within tolerance
+    (composition, periodic positions, or a shared cell).
+    """
+    systems_src = getattr(sim_src, 'model_system', None) or []
+    systems_dst = getattr(sim_dst, 'model_system', None) or []
+    try:
+        sys_src = systems_src[frame_src]
+        sys_dst = systems_dst[frame_dst]
+    except IndexError:
+        return None
+
+    symbols_src = _extract_symbols(sim_src)
+    symbols_dst = _extract_symbols(sim_dst)
+    if not symbols_src or Counter(symbols_src) != Counter(symbols_dst):
+        return None
+
+    pos_src = _extract_positions_angstrom(sys_src)
+    pos_dst = _extract_positions_angstrom(sys_dst)
+    if (
+        pos_src is None
+        or pos_dst is None
+        or pos_src.shape != pos_dst.shape
+        or len(symbols_src) != len(pos_src)
+    ):
+        return None
+
+    lat_src = _extract_lattice_angstrom(sys_src)
+    lat_dst = _extract_lattice_angstrom(sys_dst)
+    if (
+        lat_src is None
+        or lat_dst is None
+        or not np.allclose(lat_src, lat_dst, atol=cell_tol)
+    ):
+        return None
+
+    try:
+        frac_src = pos_src @ np.linalg.inv(lat_src)
+        frac_dst = pos_dst @ np.linalg.inv(lat_dst)
+    except np.linalg.LinAlgError:
+        return None
+
+    perm = _match_periodic(
+        frac_src, frac_dst, lat_src, symbols_src, symbols_dst, pos_tol=pos_tol
+    )
+    return None if perm is None else [int(i) for i in perm]
 
 
 def _norm_relpath(path: str) -> str:
@@ -346,6 +457,10 @@ def _path_proximity_score(path_a: str, path_b: str) -> tuple[int, int, int]:
         stem_score = 1 if prefix_len >= 3 else 0
 
     return (same_dir, same_parent, stem_score)
+
+
+def _has_model_system(sim: Any) -> bool:
+    return bool(getattr(sim, 'model_system', None))
 
 
 def _compositions_compatible(sim_a: Any, sim_b: Any) -> bool:
@@ -397,6 +512,11 @@ def select_companion_archives(
                 and not _compositions_compatible(cand_sim, magres_sim)
             ):
                 continue
+            # Same stem alone is not enough: a different polymorph or volume with
+            # the same name must not be linked.
+            if _has_model_system(cand_sim) and _has_model_system(magres_sim):
+                if not struct_match:
+                    continue
             tier = 3
         # Tier 2: same directory & structure match
         elif same_dir and struct_match:

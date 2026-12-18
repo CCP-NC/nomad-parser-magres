@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 from nomad.client import normalize_all
 from nomad.datamodel import EntryArchive, EntryMetadata
 from nomad.units import ureg
@@ -21,6 +24,8 @@ from nomad_simulations.schema_packages.workflow import (
 
 from nomad_parser_magres.parsers.parser import MagresParser
 from nomad_parser_magres.parsers.workflow import (
+    _min_image_distances,
+    align_atom_indices,
     is_geometry_optimization_archive,
     is_nmr_first_principles_archive,
     select_companion_archives,
@@ -382,3 +387,148 @@ def test_combined_entry_links_preceding_geomopt_with_mproxy_references():
     assert getattr(raw_input_ref, 'm_proxy_value', None) == (
         '../upload/archive/geom_entry_123#/data/model_system/0'
     )
+
+
+def test_min_image_distance_on_skewed_triclinic_cell():
+    # Naive per-axis wrapping gives |(0.5, 0.5, 0) . L| = sqrt(20); the image
+    # (-0.5, 0.5, 0) reaches sqrt(5), which only the 27-image search finds.
+    lattice = np.array([[5.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 5.0]])
+    dist = _min_image_distances(np.array([0.5, 0.5, 0.0]), lattice)
+    assert float(dist) == pytest.approx(np.sqrt(5.0))
+
+
+def test_structures_match_skewed_cell_translated_structure():
+    lattice_frac = [[0.0, 0.0, 0.0], [0.5, 0.25, 0.1], [0.3, 0.6, 0.8]]
+    shifted = [[x + 1.0, y, z] for x, y, z in lattice_frac]
+    a = _make_magres_archive('a/si.magres', ['Si', 'Si', 'Si'], lattice_frac, 5.0)
+    b = _make_magres_archive('b/si.magres', ['Si', 'Si', 'Si'], shifted, 5.0)
+    assert structures_match(a.data, 0, b.data, 0) is True
+
+
+def test_structures_match_origin_shifted_structure():
+    base = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.5]]
+    shift = np.array([0.3, 0.1, 0.2])
+    moved = [list((np.array(p) + shift) % 1.0) for p in base]
+    a = _make_magres_archive('a/mgo.magres', ['Mg', 'O', 'O'], base, 5.0)
+    b = _make_magres_archive('b/mgo.magres', ['Mg', 'O', 'O'], moved, 5.0)
+    assert structures_match(a.data, 0, b.data, 0) is True
+
+    broken = [list(p) for p in moved]
+    broken[2] = [0.0, 0.2, 0.5]
+    c = _make_magres_archive('c/mgo.magres', ['Mg', 'O', 'O'], broken, 5.0)
+    assert structures_match(a.data, 0, c.data, 0) is False
+
+
+def test_structures_match_uses_hungarian_assignment_not_greedy():
+    # Along x in a 10 A cube: greedy pairs A0 with B0 and strands A1 beyond the
+    # tolerance; the optimal assignment A0->B1, A1->B0 is within 0.05 A.
+    a = _make_magres_archive(
+        'a/si.magres', ['Si', 'Si'], [[0.502, 0, 0], [0.5, 0, 0]], 10.0
+    )
+    b = _make_magres_archive(
+        'b/si.magres', ['Si', 'Si'], [[0.5, 0, 0], [0.506, 0, 0]], 10.0
+    )
+    assert structures_match(a.data, 0, b.data, 0) is True
+
+
+def test_align_atom_indices_maps_reordered_elements():
+    src = _make_magres_archive(
+        'src/x.magres',
+        ['H', 'C', 'O'],
+        [[0.1, 0.0, 0.0], [0.5, 0.5, 0.0], [0.2, 0.7, 0.3]],
+        10.0,
+    )
+    dst = _make_magres_archive(
+        'dst/x.magres',
+        ['C', 'H', 'O'],
+        [[0.5, 0.5, 0.0], [0.1, 0.0, 0.0], [0.2, 0.7, 0.3]],
+        10.0,
+    )
+    assert align_atom_indices(src.data, 0, dst.data, 0) == [1, 0, 2]
+
+    moved = _make_magres_archive(
+        'moved/x.magres',
+        ['C', 'H', 'O'],
+        [[0.5, 0.5, 0.0], [0.1, 0.0, 0.0], [0.2, 0.9, 0.3]],
+        10.0,
+    )
+    assert align_atom_indices(src.data, 0, moved.data, 0) is None
+
+
+def test_tier1_rejects_same_stem_different_polymorph_or_volume():
+    magres = _make_magres_archive(
+        'dir/si.magres', ['Si', 'Si'], [[0, 0, 0], [0.25, 0.25, 0.25]], 5.43
+    )
+    other_volume = _make_nmr_fp_archive(
+        'dir/si.castep', ['Si', 'Si'], [[0, 0, 0], [0.25, 0.25, 0.25]], 4.0
+    )
+    other_polymorph = _make_nmr_fp_archive(
+        'dir/si.castep', ['Si', 'Si'], [[0, 0, 0], [0.5, 0.5, 0.5]], 5.43
+    )
+    for candidate in (other_volume, other_polymorph):
+        nmr, geom = select_companion_archives(
+            'dir/si.magres', magres, [('dir/si.castep', candidate)]
+        )
+        assert nmr is None
+        assert geom is None
+
+
+def test_combined_geomopt_to_nmr_sets_nmr_method_ref():
+    geom = _make_geom_opt_archive(
+        '01_opt/si.castep',
+        ['Si', 'Si'],
+        init_frac=[[0, 0, 0], [0.26, 0.26, 0.26]],
+        init_a=5.50,
+        final_frac=[[0, 0, 0], [0.25, 0.25, 0.25]],
+        final_a=5.43,
+    )
+    magres = _make_magres_archive(
+        '02_nmr/si.magres', ['Si', 'Si'], [[0, 0, 0], [0.25, 0.25, 0.25]], 5.43
+    )
+    parser = MagresParser()
+    parser.archive = magres
+    parser.basename = 'si.magres'
+    assert parser.link_companion_workflows(
+        logger=LOGGER, candidates=[('01_opt/si.castep', geom)]
+    )
+    assert magres.workflow2.method.nmr_method_ref is magres.data.model_method[-1]
+
+
+def test_collect_upload_candidates_paginates_beyond_ten_entries(monkeypatch):
+    import nomad.search as nomad_search  # noqa: PLC0415
+
+    total = 25
+    entries = [
+        {'entry_id': f'e{i}', 'mainfile': f'calc_{i}/out.castep'} for i in range(total)
+    ]
+    calls: list[str | None] = []
+
+    def fake_search(**kwargs):
+        pagination = kwargs['pagination']
+        start = int(pagination.page_after_value or 0)
+        calls.append(pagination.page_after_value)
+        page = entries[start : start + 10]
+        next_after = str(start + 10) if start + 10 < total else None
+        return SimpleNamespace(
+            data=page,
+            pagination=SimpleNamespace(next_page_after_value=next_after),
+        )
+
+    monkeypatch.setattr(nomad_search, 'search', fake_search)
+
+    class FakeContext:
+        def load_archive(self, entry_id, upload_id, _):
+            return EntryArchive(metadata=EntryMetadata(entry_id=entry_id))
+
+    archive = SimpleNamespace(
+        metadata=SimpleNamespace(
+            upload_id='upload_1', entry_id='self', main_author=None
+        ),
+        m_context=FakeContext(),
+    )
+    parser = MagresParser()
+    parser.archive = archive
+    candidates = parser._collect_upload_candidates(LOGGER)
+    assert len(candidates) == total
+    assert {path for path, _ in candidates} == {e['mainfile'] for e in entries}
+    assert calls == [None, '10', '20']
