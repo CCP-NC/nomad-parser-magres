@@ -33,9 +33,9 @@ dependencies = [
 ]
 
 [project.urls]
-"Homepage" = "https://github.com/FAIRmat-NFDI/nomad-parser-magres"
-"Bug Tracker" = "https://github.com/FAIRmat-NFDI/nomad-parser-magres/issues"
-"Documentation" = "https://github.com/FAIRmat-NFDI/nomad-parser-magres"
+"Homepage" = "https://github.com/CCP-NC/nomad-parser-magres"
+"Bug Tracker" = "https://github.com/CCP-NC/nomad-parser-magres/issues"
+"Documentation" = "https://github.com/CCP-NC/nomad-parser-magres"
 
 [project.optional-dependencies]
 dev = [
